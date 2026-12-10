@@ -1,4 +1,5 @@
 // @ts-check
+import { renderFormattedMessage } from './format.js';
 
 const cell = /** @type {HTMLFormElement} */ (document.querySelector('#cell'));
 const prompt = /** @type {HTMLTextAreaElement} */ (document.querySelector('#prompt'));
@@ -90,13 +91,17 @@ reset.addEventListener('click', () => {
     prompt.focus();
 });
 
-/** Appends one message as plain text, including any HTML or code in the reply. */
+/** Appends a user prompt as plain text or a model reply with Markdown and LaTeX math formatting. */
 function appendMessage(/** @type {string} */ label, /** @type {string} */ text) {
     const heading = document.createElement('strong');
     heading.textContent = label;
-    const message = document.createElement('pre');
-    message.textContent = text;
-    conversation.append(heading, message);
+    if (label === 'Result') {
+        conversation.append(heading, renderFormattedMessage(text));
+    } else {
+        const message = document.createElement('pre');
+        message.textContent = text;
+        conversation.append(heading, message);
+    }
 }
 
 cell.addEventListener('submit', (event) => {

@@ -132,6 +132,52 @@ img { max-width: 100%; height: auto; }
     white-space: pre-wrap;
     overflow-wrap: anywhere;
 }
+.message-body {
+    margin: .5em 0 1em;
+    line-height: 1.55;
+    overflow-wrap: anywhere;
+}
+.message-body p { margin: .5em 0; }
+.message-body p:first-child { margin-top: 0; }
+.message-body p:last-child { margin-bottom: 0; }
+.message-body .math-block {
+    margin: .75em 0;
+    overflow-x: auto;
+}
+.message-body pre {
+    margin: .75em 0;
+    padding: .6em .8em;
+    background: #f6f8fa;
+    border: 1px solid #e1e4e8;
+    border-radius: 4px;
+    overflow-x: auto;
+}
+.message-body code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 90%;
+    background: #f6f8fa;
+    padding: .1em .3em;
+    border-radius: 3px;
+}
+.message-body pre code {
+    background: none;
+    padding: 0;
+    font-size: inherit;
+}
+.message-body ul, .message-body ol {
+    margin: .5em 0;
+    padding-left: 1.5em;
+}
+.message-body blockquote {
+    margin: .5em 0;
+    padding-left: .8em;
+    border-left: 3px solid #ccc;
+    color: #555;
+}
+.message-body h3, .message-body h4, .message-body h5 {
+    margin: .8em 0 .4em;
+    font-size: 1em;
+}
 #status:empty { margin: 0; }
 #status.error { color: #a00; }
 .reset { margin-top: .5em; }
