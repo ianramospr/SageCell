@@ -8,7 +8,9 @@
   },
   "scripts": {
     "start": "node server.ts",
+    "index": "node scripts/build-index.ts",
     "test": "node --test",
+    "test:live": "SAGECELL_LIVE=1 node --test test/sage.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {

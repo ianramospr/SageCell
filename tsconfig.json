@@ -10,5 +10,5 @@
     "erasableSyntaxOnly": true,
     "types": ["node"]
   },
-  "include": ["*.ts", "test/*.ts", "public/app.js"]
+  "include": ["*.ts", "scripts/*.ts", "test/*.ts", "public/app.js"]
 }

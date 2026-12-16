@@ -4,8 +4,9 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { askCodex, type Exchange } from './codex.ts';
-import { answerCoursePhoto } from './mate4145.ts';
+import { askCodex, checkCodex, type Exchange } from './codex.ts';
+import { answerCourseChat, answerCoursePhoto } from './mate4145.ts';
+import { runSage, sageLanguages } from './sage.ts';
 
 const HOST = '127.0.0.1';
 const MAX_BODY_BYTES = 400 * 1024;
@@ -23,10 +24,10 @@ const MAX_HISTORY = 8;
 const MAX_PROMPT = 16_000;
 const MAX_REPLY = 32_000;
 const MAX_CONTEXT = 48_000;
-const codeLanguages = new Map([
-  ['sage', 'Sage'], ['gap', 'Gap'], ['gp', 'GP'], ['html', 'HTML'], ['macaulay2', 'Macaulay2'],
-  ['maxima', 'Maxima'], ['octave', 'Octave'], ['python', 'Python'], ['r', 'R'], ['singular', 'Singular'],
-]);
+const MAX_SAGE_RUNS = 3;
+const CHAT_TIMEOUT = 300_000;
+const PHOTO_TIMEOUT = 180_000;
+const SAGE_TIMEOUT = 90_000;
 const assets = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
@@ -57,12 +58,19 @@ function validChat(value: unknown): value is { prompt: string; history: Exchange
   });
 }
 
-/** Serves the static UI and same-origin chat and photo endpoints over IPv4 loopback. */
-export function createApp(cwd: string, run: typeof askCodex = askCodex): Server {
+export interface Services {
+  chat: typeof answerCourseChat;
+  sage: typeof runSage;
+}
+
+/** Serves the static UI and same-origin chat, Sage and photo endpoints over IPv4 loopback. */
+export function createApp(cwd: string, run: typeof askCodex = askCodex, services: Partial<Services> = {}): Server {
+  const { chat: answerChat = answerCourseChat, sage = runSage } = services;
   let busy = false;
+  let sageRuns = 0;
   const server = createServer({ requestTimeout: 15_000, headersTimeout: 10_000 }, (req, res) => {
     res.setHeader('Content-Security-Policy',
-      "default-src 'none'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' https://cdn.jsdelivr.net; font-src 'self' https://cdn.jsdelivr.net; img-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+      "default-src 'none'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' https://cdn.jsdelivr.net; font-src 'self' https://cdn.jsdelivr.net; img-src 'self' data:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('Cache-Control', 'no-store');
@@ -82,7 +90,8 @@ export function createApp(cwd: string, run: typeof askCodex = askCodex): Server 
     }
 
     const photo = req.url === '/api/photo';
-    if (req.url !== '/api/chat' && !photo) {
+    const sageRequest = req.url === '/api/sage';
+    if (req.url !== '/api/chat' && !photo && !sageRequest) {
       const asset = assets.get(req.url?.split('?')[0] ?? '');
       if (asset && (req.method === 'GET' || req.method === 'HEAD')) {
         const [file, type] = asset;
@@ -110,7 +119,7 @@ export function createApp(cwd: string, run: typeof askCodex = askCodex): Server 
       json(res, 415, { error: photo ? 'Use a JPEG, PNG or HEIC photo.' : 'Send a JSON request.' });
       return;
     }
-    if (busy) {
+    if (sageRequest ? sageRuns >= MAX_SAGE_RUNS : busy) {
       json(res, 429, { error: 'An evaluation is already in progress. Try again shortly.' });
       return;
     }
@@ -129,6 +138,10 @@ export function createApp(cwd: string, run: typeof askCodex = askCodex): Server 
     }
 
     const body = Buffer.concat(chunks, bytes);
+    if (sageRequest) {
+      await handleSage(body, res);
+      return;
+    }
     let chat: { prompt: string; history: Exchange[] } | undefined;
     if (photo) {
       if (!matchesPhotoType(body, type)) {
@@ -148,19 +161,11 @@ export function createApp(cwd: string, run: typeof askCodex = askCodex): Server 
         return;
       }
       const { prompt, history, language } = data;
-      if (language === undefined || language === 'chat') {
-        chat = { prompt, history };
-      } else {
-        const name = typeof language === 'string' ? codeLanguages.get(language) : undefined;
-        if (!name) {
-          json(res, 400, { error: 'Choose a supported language.' });
-          return;
-        }
-        chat = {
-          prompt: `The selected language is ${name}. Analyze the input in that language and explain the expected result. Do not execute it or claim that it was run. If the input is a question, answer it in the context of this language.\n\n${prompt}`,
-          history,
-        };
+      if (language !== undefined && language !== 'chat') {
+        json(res, 400, { error: 'Choose a supported language.' });
+        return;
       }
+      chat = { prompt, history };
     }
     // Another upload may have finished while this request was reading its body.
     if (busy) {
@@ -171,12 +176,13 @@ export function createApp(cwd: string, run: typeof askCodex = askCodex): Server 
     busy = true;
     const disconnect = new AbortController();
     res.once('close', () => disconnect.abort());
-    const timeout = AbortSignal.timeout(180_000);
+    const timeout = AbortSignal.timeout(chat ? CHAT_TIMEOUT : PHOTO_TIMEOUT);
     const signal = AbortSignal.any([disconnect.signal, timeout]);
     let photoDirectory: string | undefined;
     try {
       if (chat) {
-        json(res, 200, { reply: await run(chat.prompt, chat.history, cwd, signal) });
+        photoDirectory = await mkdtemp(join(tmpdir(), 'sagecell-chat-'));
+        json(res, 200, { reply: await answerChat(run, chat.prompt, chat.history, photoDirectory, signal) });
         return;
       }
       const prepStarted = performance.now();
@@ -206,15 +212,71 @@ export function createApp(cwd: string, run: typeof askCodex = askCodex): Server 
       if (timeout.aborted) {
         json(res, 504, { error: 'Evaluation timed out. Try again.' });
       } else {
-        console.error('Codex request failed:', error instanceof Error ? error.message : 'unknown error');
-        json(res, 502, { error: 'The local server could not complete the evaluation. Check its terminal output, then try again.' });
+        const message = error instanceof Error ? error.message : 'unknown error';
+        console.error('Codex request failed:', message);
+        json(res, 502, { error: message.startsWith('Codex')
+          ? message
+          : 'The local server could not complete the evaluation. Check its terminal output, then try again.' });
       }
     } finally {
       busy = false;
       if (photoDirectory) await rm(photoDirectory, { recursive: true, force: true });
     }
   }
+  async function handleSage(body: Buffer, res: ServerResponse) {
+    let data: unknown;
+    try {
+      data = JSON.parse(body.toString('utf8'));
+    } catch {
+      json(res, 400, { error: 'Invalid JSON request.' });
+      return;
+    }
+    if (!data || typeof data !== 'object' || !('code' in data) || typeof data.code !== 'string' ||
+        !data.code.trim() || data.code.length > MAX_PROMPT) {
+      json(res, 400, { error: 'Enter code of up to 16,000 characters.' });
+      return;
+    }
+    const language = 'language' in data && data.language !== undefined ? data.language : 'sage';
+    if (typeof language !== 'string' || !sageLanguages.has(language)) {
+      json(res, 400, { error: 'Choose a supported language.' });
+      return;
+    }
+    if (sageRuns >= MAX_SAGE_RUNS) {
+      json(res, 429, { error: 'An evaluation is already in progress. Try again shortly.' });
+      return;
+    }
+    sageRuns++;
+    const disconnect = new AbortController();
+    res.once('close', () => disconnect.abort());
+    const timeout = AbortSignal.timeout(SAGE_TIMEOUT);
+    try {
+      json(res, 200, { outputs: await sage(data.code, language, AbortSignal.any([disconnect.signal, timeout])) });
+    } catch (error) {
+      if (disconnect.signal.aborted) return;
+      if (timeout.aborted) {
+        json(res, 504, { error: 'The Sage computation timed out.' });
+      } else {
+        console.error('Sage request failed:', error instanceof Error ? error.message : 'unknown error');
+        json(res, 502, { error: 'Could not run the code on SageMathCell (sagecell.sagemath.org). Check your internet connection and try again.' });
+      }
+    } finally {
+      sageRuns--;
+    }
+  }
   return server;
+}
+
+/** Prints setup problems that would stop the tutor, Sage or page rendering from working. */
+async function checkSetup() {
+  const problems = [await checkCodex()];
+  try {
+    await convertImage('pdftoppm', ['-v'], { timeout: 10_000 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      problems.push('pdftoppm (Poppler) was not found, so the tutor cannot view the course PDF pages. Install it with `brew install poppler`.');
+    }
+  }
+  for (const problem of problems.filter(Boolean)) console.warn(`⚠️  ${problem}`);
 }
 
 if (import.meta.main) {
@@ -234,4 +296,5 @@ if (import.meta.main) {
     });
   }
   server.listen(port, HOST, () => console.log(`SageCell is running at http://${HOST}:${port}/`));
+  void checkSetup();
 }

@@ -65,6 +65,7 @@ export function renderFormattedMessage(text) {
 
         // Fenced code block
         if (line.trimStart().startsWith('```')) {
+            const fenceLanguage = line.trim().slice(3).trim().toLowerCase();
             const codeLines = [];
             i++;
             while (i < lines.length && !lines[i].trimStart().startsWith('```')) {
@@ -75,6 +76,7 @@ export function renderFormattedMessage(text) {
             const pre = document.createElement('pre');
             const code = document.createElement('code');
             code.textContent = codeLines.join('\n');
+            if (/^[a-z0-9]+$/.test(fenceLanguage)) pre.dataset.language = fenceLanguage;
             pre.append(code);
             container.append(pre);
             continue;
@@ -145,6 +147,7 @@ export function renderFormattedMessage(text) {
         // Ordered list
         if (/^\d+\.\s+/.test(line)) {
             const ol = document.createElement('ol');
+            ol.start = Number(/^(\d+)/.exec(line)?.[1] ?? 1);
             while (i < lines.length && /^\d+\.\s+/.test(lines[i])) {
                 const li = document.createElement('li');
                 appendInline(li, lines[i].replace(/^\d+\.\s+/, ''));
@@ -180,10 +183,15 @@ export function renderFormattedMessage(text) {
         container.append(p);
     }
 
-    // Render LaTeX math if KaTeX auto-render is loaded
-    const renderMath = /** @type {any} */ (window).renderMathInElement;
-    if (typeof renderMath === 'function') {
-        renderMath(container, {
+    renderMath(container);
+    return container;
+}
+
+/** Renders LaTeX math in an element if KaTeX auto-render is loaded. */
+function renderMath(/** @type {HTMLElement} */ element) {
+    const render = /** @type {any} */ (window).renderMathInElement;
+    if (typeof render === 'function') {
+        render(element, {
             delimiters: [
                 { left: '$$', right: '$$', display: true },
                 { left: '\\[', right: '\\]', display: true },
@@ -193,6 +201,68 @@ export function renderFormattedMessage(text) {
             throwOnError: false,
         });
     }
+}
 
+const SAFE_TAGS = new Set(['b', 'i', 'em', 'strong', 'u', 'p', 'div', 'span', 'br', 'hr', 'table', 'thead', 'tbody',
+    'tr', 'td', 'th', 'ul', 'ol', 'li', 'pre', 'code', 'sub', 'sup', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote', 'a']);
+
+/** Copies only allow-listed elements and text from untrusted HTML; drops scripts, styles, events and other attributes. */
+function appendSafeHtml(/** @type {Node} */ parent, /** @type {Node} */ source) {
+    for (const node of source.childNodes) {
+        if (node.nodeType === Node.TEXT_NODE) {
+            parent.appendChild(document.createTextNode(node.textContent ?? ''));
+        } else if (node instanceof Element) {
+            const tag = node.tagName.toLowerCase();
+            if (tag === 'script' || tag === 'style') continue;
+            if (!SAFE_TAGS.has(tag)) {
+                appendSafeHtml(parent, node);
+                continue;
+            }
+            const copy = document.createElement(tag);
+            const href = node.getAttribute('href');
+            if (copy instanceof HTMLAnchorElement && href && /^https?:\/\//i.test(href)) {
+                copy.href = href;
+                copy.target = '_blank';
+                copy.rel = 'noopener noreferrer';
+            }
+            appendSafeHtml(copy, node);
+            parent.appendChild(copy);
+        }
+    }
+}
+
+/**
+ * Renders the outputs of a SageMathCell computation.
+ * @param {{type: string, text?: string, html?: string, src?: string}[]} outputs
+ * @returns {HTMLDivElement}
+ */
+export function renderSageOutputs(outputs) {
+    const container = document.createElement('div');
+    container.className = 'sage-output';
+    for (const output of outputs) {
+        if (output.type === 'image' && typeof output.src === 'string' && /^data:image\/(png|jpeg|gif|svg\+xml);base64,/.test(output.src)) {
+            const image = document.createElement('img');
+            image.src = output.src;
+            image.alt = 'Sage graphics output';
+            container.append(image);
+        } else if (output.type === 'html' && typeof output.html === 'string') {
+            const div = document.createElement('div');
+            div.className = 'sage-html';
+            appendSafeHtml(div, new DOMParser().parseFromString(output.html, 'text/html').body);
+            container.append(div);
+        } else if (typeof output.text === 'string') {
+            const pre = document.createElement('pre');
+            pre.className = output.type === 'error' || output.type === 'stderr' ? 'sage-error' : '';
+            pre.textContent = output.text.replace(/\n$/, '');
+            container.append(pre);
+        }
+    }
+    if (!outputs.length) {
+        const empty = document.createElement('p');
+        empty.className = 'sage-empty';
+        empty.textContent = 'The code ran without output. Use print() or end with an expression to see a result.';
+        container.append(empty);
+    }
+    renderMath(container);
     return container;
 }

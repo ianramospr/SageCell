@@ -1,5 +1,5 @@
 // @ts-check
-import { renderFormattedMessage } from './format.js';
+import { renderFormattedMessage, renderSageOutputs } from './format.js';
 
 const cell = /** @type {HTMLFormElement} */ (document.querySelector('#cell'));
 const prompt = /** @type {HTMLTextAreaElement} */ (document.querySelector('#prompt'));
@@ -55,12 +55,21 @@ function toggleEditor() {
 prompt.addEventListener('input', updateGutter);
 prompt.addEventListener('scroll', syncScroll);
 fullscreen.addEventListener('click', toggleEditor);
-language.addEventListener('change', updatePromptLabel);
+try {
+    const saved = localStorage.getItem('sagecell-language');
+    if (saved && [...language.options].some(option => option.value === saved)) language.value = saved;
+} catch {
+    // Storage may be unavailable; keep the default language.
+}
+language.addEventListener('change', () => {
+    updatePromptLabel();
+    try { localStorage.setItem('sagecell-language', language.value); } catch { /* optional */ }
+});
 updatePromptLabel();
 
 function updatePromptLabel() {
     promptLabel.textContent = language.value === 'chat'
-        ? 'Type a message below and press Evaluate.'
+        ? 'Ask the MATE4145 tutor a question below and press Evaluate. Answers follow the course material.'
         : `Type some ${language.selectedOptions[0].text} code below and press Evaluate.`;
 }
 
@@ -91,17 +100,43 @@ reset.addEventListener('click', () => {
     prompt.focus();
 });
 
+const runnable = new Set(['sage', 'python', 'gap', 'gp', 'maxima', 'singular', 'octave', 'r', 'macaulay2']);
+
 /** Appends a user prompt as plain text or a model reply with Markdown and LaTeX math formatting. */
 function appendMessage(/** @type {string} */ label, /** @type {string} */ text) {
     const heading = document.createElement('strong');
     heading.textContent = label;
     if (label === 'Result') {
-        conversation.append(heading, renderFormattedMessage(text));
+        const body = renderFormattedMessage(text);
+        for (const block of body.querySelectorAll('pre[data-language]')) {
+            const blockLanguage = /** @type {HTMLElement} */ (block).dataset.language ?? '';
+            if (!runnable.has(blockLanguage)) continue;
+            const run = document.createElement('button');
+            run.type = 'button';
+            run.className = 'run-code';
+            run.textContent = `Run in ${blockLanguage === 'sage' ? 'Sage' : [...language.options].find(option => option.value === blockLanguage)?.text ?? blockLanguage}`;
+            run.addEventListener('click', () => {
+                if (request) return;
+                language.value = blockLanguage;
+                updatePromptLabel();
+                prompt.value = block.textContent ?? '';
+                updateGutter();
+                cell.requestSubmit();
+            });
+            block.after(run);
+        }
+        conversation.append(heading, body);
     } else {
         const message = document.createElement('pre');
         message.textContent = text;
         conversation.append(heading, message);
     }
+}
+
+/** Summarizes Sage outputs as text so the tutor can discuss the computation in later questions. */
+function outputsAsText(/** @type {{type: string, text?: string}[]} */ outputs) {
+    return outputs.map(output => output.type === 'image' ? '[graphics]' : output.type === 'html' ? '[formatted output]' : output.text ?? '')
+        .join('\n').trim() || '[no output]';
 }
 
 cell.addEventListener('submit', (event) => {
@@ -228,13 +263,14 @@ async function send(/** @type {string} */ text, /** @type {File | undefined} */ 
     choosePhoto.disabled = true;
     evaluate.textContent = 'Stop';
     status.classList.remove('error');
-    status.textContent = file ? `Reading ${file.name}…` : 'Evaluating…';
+    const code = !file && language.value !== 'chat' ? language.value : undefined;
+    status.textContent = file ? `Reading ${file.name}…` : code ? 'Running on SageMathCell…' : 'The tutor is consulting the course material… (this can take a minute or two)';
 
     try {
-        const response = await fetch(file ? '/api/photo' : '/api/chat', {
+        const response = await fetch(file ? '/api/photo' : code ? '/api/sage' : '/api/chat', {
             method: 'POST',
             headers: { 'Content-Type': contentType },
-            body: file ?? JSON.stringify({ prompt: text, history, language: language.value }),
+            body: file ?? JSON.stringify(code ? { code: text, language: code } : { prompt: text, history }),
             signal: controller.signal,
         });
         const data = await response.json();
@@ -244,9 +280,21 @@ async function send(/** @type {string} */ text, /** @type {File | undefined} */ 
         }
         if (!response.ok) throw new Error(data.error || 'The local server could not answer.');
 
-        appendMessage('You', text);
-        appendMessage('Result', data.reply);
-        history.push({ prompt: text, reply: data.reply.slice(0, 32_000) });
+        if (code) {
+            const name = language.selectedOptions[0].text;
+            appendMessage(`${name} code`, text);
+            const heading = document.createElement('strong');
+            heading.textContent = 'Output';
+            conversation.append(heading, renderSageOutputs(data.outputs));
+            history.push({
+                prompt: `I ran this ${name} code on SageMathCell:\n${text}`.slice(0, 16_000),
+                reply: `Output:\n${outputsAsText(data.outputs)}`.slice(0, 8_000),
+            });
+        } else {
+            appendMessage('You', text);
+            appendMessage('Result', data.reply);
+            history.push({ prompt: text, reply: data.reply.slice(0, 32_000) });
+        }
         while (history.length > 8 || history.reduce((size, turn) => size + turn.prompt.length + turn.reply.length, 0) > 48_000) {
             history.shift();
         }

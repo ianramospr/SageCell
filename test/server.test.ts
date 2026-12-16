@@ -4,11 +4,14 @@ import { access, readFile } from 'node:fs/promises';
 import { get } from 'node:http';
 import { type AddressInfo } from 'node:net';
 import { test, type TestContext } from 'node:test';
-import { createApp } from '../server.ts';
-import { type askCodex, type Exchange } from '../codex.ts';
+import { createApp, type Services } from '../server.ts';
+import { type askCodex } from '../codex.ts';
 
-async function start(t: TestContext, run: typeof askCodex) {
-  const server = createApp(process.cwd(), run).listen(0, '127.0.0.1');
+// The course chat stage is tested in mate4145.test.ts; here it forwards the raw prompt to the runner.
+const directChat: Services['chat'] = (run, prompt, history, directory, signal) => run(prompt, history, directory, signal);
+
+async function start(t: TestContext, run: typeof askCodex, services: Partial<Services> = {}) {
+  const server = createApp(process.cwd(), run, { chat: directChat, ...services }).listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => { server.close(); server.closeAllConnections(); });
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -20,7 +23,14 @@ async function start(t: TestContext, run: typeof askCodex) {
       body: JSON.stringify(body),
     });
   }
-  return { origin, post };
+  function sage(body: unknown) {
+    return fetch(`${origin}/api/sage`, {
+      method: 'POST',
+      headers: { Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  }
+  return { origin, post, sage };
 }
 
 test('serves the cell and forwards prompts and conversation to the CLI runner', async (t) => {
@@ -37,8 +47,8 @@ test('serves the cell and forwards prompts and conversation to the CLI runner', 
   assert.match(html, /<title>Sage Cell Server<\/title>/);
   assert.match(html, /<option value="sage">Sage<\/option>/);
   assert.match(html, /<option value="html">HTML<\/option>/);
-  assert.match(html, /<option value="chat">ChatGPT<\/option>/);
-  assert.doesNotMatch(html.replace('<option value="chat">ChatGPT</option>', ''), /chatgpt|openai|codex/i);
+  assert.match(html, /<option value="chat">ChatGPT \(MATE4145 tutor\)<\/option>/);
+  assert.doesNotMatch(html.replace('<option value="chat">ChatGPT (MATE4145 tutor)</option>', ''), /chatgpt|openai|codex/i);
   assert.doesNotMatch(await (await fetch(`${origin}/app.js`)).text(), /chatgpt|openai|codex/i);
   assert.equal((await fetch(`${origin}/server.ts`)).status, 404);
   assert.equal((await fetch(`${origin}/api/chat`)).status, 405);
@@ -47,21 +57,30 @@ test('serves the cell and forwards prompts and conversation to the CLI runner', 
   assert.deepEqual(await response.json(), { reply: 'Ada' });
 });
 
-test('uses the selected language for code analysis and preserves direct chat prompts', async (t) => {
+test('runs code on SageMathCell for every language and keeps chat on the tutor', async (t) => {
   const run = t.mock.fn(async (prompt: string) => prompt);
-  const { post } = await start(t, run);
-  const history: Exchange[] = [];
-  for (const [language, name, prompt] of [['sage', 'Sage', 'factor(12)'], ['html', 'HTML', '<p>Hello</p>']]) {
-    const response = await post({ language, prompt, history });
+  const sageRunner = t.mock.fn<Services['sage']>(async (code, language) => [{ type: 'stdout', text: `${language}:${code}` }]);
+  const { post, sage } = await start(t, run, { sage: sageRunner });
+  for (const language of ['sage', 'python', 'gap', 'html']) {
+    const response = await sage({ code: 'factor(12)', language });
     assert.equal(response.status, 200);
-    const { reply } = await response.json();
-    assert.ok(reply.startsWith(`The selected language is ${name}.`));
-    assert.ok(reply.endsWith(prompt));
+    assert.deepEqual(await response.json(), { outputs: [{ type: 'stdout', text: `${language}:factor(12)` }] });
   }
-  const direct = await post({ language: 'chat', prompt: 'Hello', history });
+  assert.equal((await sage({ code: 'factor(12)' })).status, 200, 'language defaults to Sage');
+  assert.equal((await sage({ code: '1', language: 'cobol' })).status, 400);
+  assert.equal((await sage({ code: '   ', language: 'sage' })).status, 400);
+  assert.equal(sageRunner.mock.callCount(), 5);
+
+  const direct = await post({ language: 'chat', prompt: 'Hello', history: [] });
   assert.deepEqual(await direct.json(), { reply: 'Hello' });
-  assert.equal((await post({ language: 'unsupported', prompt: 'Hello', history })).status, 400);
-  assert.equal(run.mock.callCount(), 3);
+  assert.equal((await post({ language: 'sage', prompt: 'Hello', history: [] })).status, 400);
+  assert.equal(run.mock.callCount(), 1);
+
+  const failing = await start(t, run, { sage: async () => { throw new Error('offline'); } });
+  t.mock.method(console, 'error', () => {});
+  const failed = await failing.sage({ code: '1+1' });
+  assert.equal(failed.status, 502);
+  assert.match((await failed.json()).error, /SageMathCell/);
 });
 
 test('rejects foreign origins, invalid Host, invalid inputs, and oversized bodies', async (t) => {

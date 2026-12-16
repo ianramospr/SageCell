@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { readFile, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { type AddressInfo } from 'node:net';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { type askCodex } from '../codex.ts';
+import { answerCourseChat, buildCourseMap } from '../mate4145.ts';
 import { createApp } from '../server.ts';
 
 const png = Uint8Array.from(Buffer.from(
@@ -128,27 +131,57 @@ test('matches an initial condition and signed power to the separable-equation ex
   assert.match((await response.json()).reply, /\[L24-7f18c214, p\. original 5; 05_EDO_y_laboratorios\.pdf, p\. 70\]/);
 });
 
-test('keeps missing indexed modules explicit and attaches no substitute for an exact missing source', async (t) => {
-  for (const module of ['01_Fundamentos.pdf', '02_Sistemas_y_dependencia.pdf']) {
-    const path = new URL(`../MATE4145/${module}`, import.meta.url);
-    if (await stat(path, { throwIfNoEntry: false })) {
-      t.skip('This check uses the corpus snapshot with both PDFs missing.');
-      return;
-    }
+test('the course corpus is complete: every indexed module PDF is present with the indexed page count', async () => {
+  const index = await readFile(new URL('../MATE4145/00_INDICE.md', import.meta.url), 'utf8');
+  const counts = new Map<string, number>();
+  for (const [, module] of index.matchAll(/^- \S+ p\. \d+ = (\S+\.pdf) p\. \d+:/gm)) counts.set(module, (counts.get(module) ?? 0) + 1);
+  assert.deepEqual([...counts.keys()].sort(), [
+    '01_Fundamentos.pdf', '02_Sistemas_y_dependencia.pdf', '03_Transformaciones_y_bases.pdf',
+    '04_Subespacios_determinantes_autovalores.pdf', '05_EDO_y_laboratorios.pdf',
+  ]);
+  for (const [module, pages] of counts) {
+    const path = fileURLToPath(new URL(`../MATE4145/${module}`, import.meta.url));
+    const info = execFileSync('pdfinfo', [path], { encoding: 'utf8' });
+    assert.equal(Number(/^Pages:\s+(\d+)/m.exec(info)?.[1]), pages, module);
   }
-  const run = t.mock.fn<typeof askCodex>(async (prompt, _history, _cwd, _signal, _photo, pages) => {
-    if (!pages) return JSON.stringify({ status: 'ready', language: null, questions: [{ text: 'L05-9c5da127', searchTerms: [] }] });
-    assert.deepEqual(pages, []);
-    assert.match(prompt, /"missingLikelyModules":\["01_Fundamentos.pdf"\]/);
-    return JSON.stringify({ documented: [], reasoning: '', uncertainty: 'No localizado en las presentaciones disponibles.' });
+});
+
+test('the committed course map matches the current index', async () => {
+  const index = await readFile(new URL('../MATE4145/00_INDICE.md', import.meta.url), 'utf8');
+  const map = await readFile(new URL('../MATE4145/MAPA_DEL_CURSO.md', import.meta.url), 'utf8');
+  assert.equal(map, buildCourseMap(index), 'Run `npm run index` to regenerate MATE4145/MAPA_DEL_CURSO.md.');
+  assert.match(map, /### L15-7ce8e09f: .*\n\n02_Sistemas_y_dependencia\.pdf, pp\. 62–75/);
+  assert.match(map, /- p\. 62 \(orig\. 1\): Definición \/ Un conjunto de vectores es linealmente/);
+});
+
+test('typed chat follows the course instructions, attaches the relevant slides and lets the agent navigate', async (t) => {
+  const definition = execFileSync('pdftoppm', [
+    '-f', '62', '-l', '62', '-singlefile', '-scale-to', '1600', '-jpeg', '-jpegopt', 'quality=88',
+    fileURLToPath(new URL('../MATE4145/02_Sistemas_y_dependencia.pdf', import.meta.url)),
+  ]);
+  const directory = await mkdtemp(join(tmpdir(), 'sagecell-chat-test-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const history = [{ prompt: 'Hola', reply: '¿Qué tema quieres estudiar?' }];
+  const run = t.mock.fn<typeof askCodex>(async (prompt, context, cwd, _signal, photo, pages, options) => {
+    assert.equal(cwd, directory);
+    assert.equal(photo, undefined);
+    assert.deepEqual(context, history);
+    assert.deepEqual(options, { shell: true });
+    assert.match(prompt, /Eres mi tutor de MATE4145/);
+    assert.match(prompt, /## Procedimiento del curso/);
+    assert.match(prompt, /```sage/);
+    assert.match(prompt, /# MATE4145: mapa del curso/);
+    assert.match(prompt, /\[L15-7ce8e09f, p\. original 1; 02_Sistemas_y_dependencia\.pdf, p\. 62\] .* IMAGEN ADJUNTA #\d/);
+    assert.match(prompt, /PREGUNTA ACTUAL DEL ESTUDIANTE:\n¿Cuándo es un conjunto de vectores linealmente independiente\?$/);
+    assert.ok(pages && pages.length >= 1 && pages.length <= 3);
+    const attached = await Promise.all(pages.map(page => readFile(page)));
+    assert.ok(attached.some(image => image.equals(definition)), 'the definition slide is attached');
+    return '## Material del curso\n…';
   });
-  const { upload } = await start(t, run);
-  const response = await upload();
-  assert.equal(response.status, 200);
-  const { reply } = await response.json();
-  assert.match(reply, /No localizado en las presentaciones disponibles/);
-  assert.match(reply, /01_Fundamentos\.pdf \(94 pp\.\).*02_Sistemas_y_dependencia\.pdf \(75 pp\.\)/);
-  assert.doesNotMatch(reply, /\[L05-9c5da127/);
+  const reply = await answerCourseChat(run, '¿Cuándo es un conjunto de vectores linealmente independiente?', history,
+    directory, AbortSignal.timeout(20_000));
+  assert.equal(reply, '## Material del curso\n…');
+  assert.equal(run.mock.callCount(), 1);
 });
 
 test('asks for clarification of essential unreadable notation after one call', async (t) => {

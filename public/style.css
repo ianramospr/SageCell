@@ -204,3 +204,11 @@ img { max-width: 100%; height: auto; }
     #prompt { padding-right: 40px; }
     .fullscreen { right: 10px; }
 }
+
+.run-code { margin: -.2em 0 .8em; }
+.sage-output { margin: .3em 0 1em; }
+.sage-output pre { margin: .3em 0; white-space: pre-wrap; }
+.sage-output pre.sage-error { color: #a00; }
+.sage-output img { display: block; max-width: 100%; height: auto; margin: .4em 0; }
+.sage-html { margin: .4em 0; overflow-x: auto; }
+.sage-empty { color: #666; font-style: italic; }
